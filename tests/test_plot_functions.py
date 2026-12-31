@@ -94,3 +94,19 @@ def test_plot_uncertainty_contribution_custom_title():
     fig = plot_functions.plot_uncertainty_contribution(res, 'area', plot_title='Custom Title')
     assert isinstance(fig, plt.Figure)
     plt.close(fig)
+
+
+def test_plot_uncertainty_contribution_with_negative_contribution():
+    # Correlated inputs: the contributions are 133.3 % (a), -33.3 % (b) and 0 % (c)
+    data = {
+        'mean': {'c': 1.0, 'a': 10.0, 'b': 10.0},
+        'standard_uncertainty': {'c': 0.0, 'a': 1.0, 'b': 1.0},
+    }
+    res = uncertainty_functions.calculate_uncertainty(
+        data, lambda x: {'y': 2*x['a'] - x['b'] + x['c']}, correlation={('a', 'b'): 0.8})
+    fig = plot_functions.plot_uncertainty_contribution(res, 'y', filter_top_x=2)
+    ax = fig.axes[0]
+    assert [label.get_text() for label in ax.get_yticklabels()] == ['a', 'b']
+    negative_label = next(text for text in ax.texts if text.get_text() == '-33.3%')
+    assert ax.get_xlim()[0] < negative_label.get_position()[0] < -33.3
+    plt.close(fig)
