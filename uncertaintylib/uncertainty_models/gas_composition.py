@@ -162,10 +162,10 @@ def component_uncertainty_from_norsok_I106(composition_mole_percent: Dict[str, f
     
     This function calculates the expanded uncertainty (k=2) for gas composition 
     components based on the NORSOK I-106:2014 standard. The uncertainty depends on 
-    the mole fraction of each component and the ratio of average molar mass to 
+    the mass fraction of each component and the ratio of average molar mass to 
     component molar mass. Molar masses are automatically retrieved from GERG-2008 
-    reference values. NORSOK I-106 only provides component uncertainty down to 0.5 mol%. 
-    This function uses the same uncertainty value below 0.5 mol% to handle low concentration components.
+    reference values. NORSOK I-106 only provides component uncertainty down to 0.5 mass%. 
+    This function uses the same uncertainty value below 0.5 mass% to handle low concentration components.
 
     Note: This method do not take into account increased uncertainty for heavier components, and therefore tend to 
     underestimate compositional uncertainties for rich natural gases. The higher the molar mass of a component,
@@ -227,8 +227,8 @@ def component_uncertainty_from_norsok_I106(composition_mole_percent: Dict[str, f
     --------
     >>> composition = {'C1': 85.0, 'C2': 10.0, 'N2': 5.0}
     >>> uncertainty_data = component_uncertainty_from_norsok_I106(composition)
-    >>> print(uncertainty_data['standard_uncertainty']['C1'])
-    0.3
+    >>> print(round(uncertainty_data['standard_uncertainty']['C1'], 3))
+    0.337
     
     References
     ----------

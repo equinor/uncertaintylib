@@ -72,7 +72,7 @@ def montecarlo_property_plot_and_table(
     
     # Import inside function to avoid module-level exposure
     from . import uncertainty_functions
-    mc_stats = uncertainty_functions.calculate_monte_carlo_statistics(data)
+    mc_stats = uncertainty_functions.calculate_monte_carlo_statistics(data[[property_id]])
     
     if property_name == '':
         property_name = property_id
@@ -159,7 +159,8 @@ def plot_uncertainty_contribution(
     filter_top_x: int = 0
 ) -> plt.Figure:
     """
-    Plots the contribution of the input parameters to the total expanded uncertainty of a property.
+    Plots the contribution of the input parameters to the uncertainty of a property, as a percentage of its variance (the squared uncertainty).
+    The contributions sum to 100 %. With correlated inputs, a contribution can be negative or above 100 %.
 
     Parameters
     ----------
@@ -173,7 +174,7 @@ def plot_uncertainty_contribution(
     filter_top_x : bool
         For uncertainty results with large number of outputs, it can be convenient to filter out the top contributors to uncertainty. 
         If filter_top_x is 0, all contributors will be included. If it is set to a number, the function will retrieve the X
-        numbers of top contributors and only include theses in the plot. 
+        numbers of top contributors (largest absolute value) and only include theses in the plot. 
 
     Returns
     -------
@@ -186,8 +187,8 @@ def plot_uncertainty_contribution(
     case_res = res['contribution'][property_id]
 
     if filter_top_x != 0:
-        # Sort the dictionary by value in descending order and retrieve the first filter_top_x keys
-        top_x_dict = dict(sorted(case_res.items(), key=lambda item: item[1], reverse=True)[:filter_top_x])
+        # Sort the dictionary by absolute value in descending order and retrieve the first filter_top_x keys
+        top_x_dict = dict(sorted(case_res.items(), key=lambda item: abs(item[1]), reverse=True)[:filter_top_x])
         case_res = top_x_dict
 
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -207,7 +208,16 @@ def plot_uncertainty_contribution(
 
     # Add percentage labels to the bars
     for i, v in enumerate(case_res.values()):
-        ax.text(v+0.5, i, f'{v:.1f}%', color='#4b4b4b', fontweight='bold')
+        if v < 0:
+            ax.text(v-0.5, i, f'{v:.1f}%', color='#4b4b4b', fontweight='bold', ha='right')
+        else:
+            ax.text(v+0.5, i, f'{v:.1f}%', color='#4b4b4b', fontweight='bold')
+
+    # Negative contributions: make room for the labels to the left of the bars, and show where zero is
+    if any(v < 0 for v in case_res.values()):
+        left, right = ax.get_xlim()
+        ax.set_xlim(left - 0.1*(right - left), right)
+        ax.axvline(0, color='#4b4b4b', linewidth=0.8)
 
     # # Add line labels to the bars
     # for i, v in enumerate(case_res.keys()):
@@ -219,12 +229,12 @@ def plot_uncertainty_contribution(
     ax.spines['bottom'].set_color('#4b4b4b')
     ax.spines['left'].set_color('#4b4b4b')
     ax.tick_params(axis='both', which='major', labelsize=12)
-    ax.set_xlabel('% contribution to total expanded uncertainty', fontsize=14)
+    ax.set_xlabel('% contribution to variance', fontsize=14)
     ax.set_ylabel('Input variables', fontsize=14)
 
     # Add a plot title with a subtitle
     if plot_title == '':
-        ax.set_title(f'Contribution to Total Expanded Uncertainty in {property_id}', fontsize=16, y=1.0)
+        ax.set_title(f'Contribution to Uncertainty in {property_id}', fontsize=16, y=1.0)
     elif plot_title is None:
         #Dont include title if plot_title is set to None
         pass

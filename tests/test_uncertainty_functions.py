@@ -56,6 +56,12 @@ Example of input data format. Some of the inputs are only used in Monte Carlo.
 
 """
 
+import copy
+import itertools
+import warnings
+
+import pytest
+import pandas as pd
 from uncertaintylib import uncertainty_functions
 import numpy as np
 
@@ -504,3 +510,516 @@ def test_monte_carlo_nan_limits_unchanged():
     assert result['y'].min() >= 0.0
     assert np.array_equal(result['x'].values, reference['x'].values)
     assert np.array_equal(result['y'].values, reference['y'].values)
+
+
+#%% Perturbation used for the sensitivity coefficients
+def _single_input(mean, u, **other):
+    indata = {'mean' : {'x' : mean}, 'standard_uncertainty' : {'x' : u}}
+    indata.update({key : {'x' : value} for key, value in other.items()})
+    return indata
+
+
+def test_perturbation_follows_small_standard_uncertainty():
+    # u of sqrt(P1 - P2) = sqrt(2)*u/(2*sqrt(P1 - P2)). A 1 % perturbation of P1 doubles the pressure difference
+    indata = {
+        'mean' : {'P1' : 100, 'P2' : 99},
+        'standard_uncertainty' : {'P1' : 0.01, 'P2' : 0.01},
+        }
+    results = uncertainty_functions.calculate_uncertainty(indata, lambda x : {'y' : np.sqrt(x['P1'] - x['P2'])})
+    assert np.isclose(results['u']['y'], 0.01/np.sqrt(2), rtol=0.01)
+
+
+@pytest.mark.parametrize('mean, u, expected', [
+    (100, 0.5, 0.5),       # one standard uncertainty
+    (-100, 0.5, -0.5),     # away from zero for negative values
+    (100, 1e-6, 0.01),     # not less than 0.01 % of the mean
+    (100, 20, 1),          # not more than 1 % of the mean
+    (0.001, 1, 0.01),      # mean near zero: 1 % of the standard uncertainty
+    (0, 1, 0.01),
+    (100, np.nan, 1),      # no standard uncertainty: 1 % of the mean
+    (0, np.nan, 0.0001),
+    ])
+def test_perturbation_size(mean, u, expected):
+    calls = []
+
+    def function(x):
+        calls.append(x['x'])
+        return {'y' : 3*x['x']}
+
+    results = uncertainty_functions.calculate_sensitivity_coefficients(_single_input(mean, u), function)
+    assert np.isclose(calls[1] - calls[0], expected)
+    assert np.isclose(results['absolute_sensitivity_coefficients']['x']['y'], 3)
+
+
+def test_step_percent_sets_perturbation():
+    # The output is rounded, so the default perturbation is too small to change it
+    function = lambda x : {'y' : round(x['x'], 1)}
+    indata = _single_input(100, 0.01)
+    assert uncertainty_functions.calculate_uncertainty(indata, function)['u']['y'] == 0
+    assert np.isclose(uncertainty_functions.calculate_uncertainty(indata, function, step_percent=1)['u']['y'], 0.01)
+    with pytest.raises(ValueError):
+        uncertainty_functions.calculate_uncertainty(indata, function, step_percent=0)
+
+
+#%% Results that are not finite numbers
+def test_perturbation_is_reversed_at_the_edge_of_the_valid_range():
+    # A fraction of 1 cannot be increased
+    function = lambda x : {'y' : 2*x['x'] if x['x'] <= 1 else np.nan, 'z' : x['x']}
+    with pytest.warns(UserWarning, match='reversed.*Outputs: y. Inputs: x'):
+        results = uncertainty_functions.calculate_uncertainty(_single_input(1.0, 0.01), function)
+    assert np.isclose(results['u']['y'], 0.02)
+    assert np.isclose(results['u']['z'], 0.01)
+
+
+def test_unresolved_sensitivity_gives_nan_and_warning():
+    def function(x):
+        if x['x'] < 1:
+            raise ZeroDivisionError
+        return {'y' : 1.0 if x['x'] == 1 else np.nan, 'z' : x['x']}
+
+    with pytest.warns(UserWarning, match='are nan.*Outputs: y. Inputs: x'):
+        results = uncertainty_functions.calculate_uncertainty(_single_input(1.0, 0.01), function)
+    assert np.isnan([results[key]['y'] for key in ('u', 'U', 'U_perc')]).all()
+    assert np.isnan(results['contribution']['y']['x'])
+    assert np.isclose(results['u']['z'], 0.01)
+
+
+def test_exception_for_perturbed_input_is_not_hidden():
+    def function(x):
+        if x['x'] > 1:
+            raise ZeroDivisionError
+        return {'y' : x['x']}
+
+    with pytest.raises(ZeroDivisionError):
+        uncertainty_functions.calculate_uncertainty(_single_input(1.0, 0.01), function)
+
+
+@pytest.mark.parametrize('value', [np.nan, np.inf])
+def test_output_that_is_not_finite_has_no_uncertainty(value):
+    results = uncertainty_functions.calculate_uncertainty(_single_input(1.0, 0.01), lambda x : {'y' : value})
+    assert np.isnan(results['u']['y'])
+
+
+def test_missing_input_value_does_not_affect_other_outputs():
+    indata = {
+        'mean' : {'a' : 1.0, 'b' : np.nan},
+        'standard_uncertainty' : {'a' : 0.1, 'b' : 0.1},
+        }
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        results = uncertainty_functions.calculate_uncertainty(indata, lambda x : {'a' : x['a'], 'sum' : x['a'] + x['b']})
+    assert np.isclose(results['u']['a'], 0.1)
+    assert np.isnan(results['u']['sum'])
+
+
+def test_monte_carlo_statistics_warn_about_results_that_are_not_finite():
+    dataframe = pd.DataFrame({'a' : [1.0, 3.0, np.nan], 'b' : [np.nan]*3, 'c' : [1.0, np.inf, 1.0], 'd' : [1.0, 2.0, 3.0]})
+    with pytest.warns(UserWarning) as record:
+        statistics = uncertainty_functions.calculate_monte_carlo_statistics(dataframe)
+    messages = [str(warning.message) for warning in record if warning.category is UserWarning]
+    assert len(messages) == 1
+    message = messages[0]
+    assert 'a (1 of 3)' in message and 'c (1 of 3)' in message and 'Only NaN results: b' in message and 'd (' not in message
+    assert statistics.loc['a', 'mean'] == 2
+
+
+#%% Interpretation of the input table, which is the same for both methods
+def _both_methods(indata, function, n=20000, **correlation):
+    np.random.seed(1)
+    conventional = uncertainty_functions.calculate_uncertainty(indata, function, **correlation)['u']
+    monte_carlo = uncertainty_functions.monte_carlo_simulation(indata, function, n, **correlation).std()
+    return conventional, monte_carlo
+
+
+@pytest.mark.parametrize('mean, u, percent, expected', [
+    (-5, 0, 5, 0.25),              # negative mean, absolute uncertainty filled in with 0
+    (-5, np.nan, 5, 0.25),
+    (-5, 0.1, 5, 0.25),
+    (100, -2, 1, 2),
+    (100, None, None, np.nan),
+    ])
+def test_standard_uncertainty_selector_uses_absolute_values(mean, u, percent, expected):
+    indata = _single_input(mean, u, standard_uncertainty_percent=percent)
+    assert np.isclose(uncertainty_functions.standard_uncertainty_selector(indata)['x'], expected, equal_nan=True)
+
+
+def test_only_percent_standard_uncertainty():
+    indata = {'mean' : {'x' : 200}, 'standard_uncertainty_percent' : {'x' : 1}}
+    conventional, monte_carlo = _both_methods(indata, lambda x : {'y' : x['x']})
+    assert np.isclose(conventional['y'], 2)
+    assert np.isclose(monte_carlo['y'], 2, rtol=0.03)
+
+
+@pytest.mark.parametrize('blank', [None, np.nan, '', ' '])
+def test_blank_distribution_is_normal_if_the_input_has_an_uncertainty(blank):
+    indata = {
+        'mean' : {'a' : 10, 'b' : 20, 'c' : 30, 'model' : 'GERG'},
+        'standard_uncertainty' : {'a' : 1, 'b' : 2, 'c' : np.nan, 'model' : np.nan},
+        'distribution' : {'a' : 'Normal ', 'b' : blank, 'c' : blank, 'model' : blank},
+        }
+    original = copy.deepcopy(indata)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        conventional, monte_carlo = _both_methods(indata, lambda x : {'y' : x['a'] + x['b'] + x['c']})
+    assert np.isclose(conventional['y'], np.sqrt(5))
+    assert np.isclose(monte_carlo['y'], np.sqrt(5), rtol=0.03)
+    assert str(indata) == str(original)
+
+
+def test_named_distribution_without_uncertainty_is_held_fixed_with_warning():
+    indata = _single_input(10, np.nan, distribution='normal')
+    with pytest.warns(UserWarning, match='held fixed: x'):
+        conventional, monte_carlo = _both_methods(indata, lambda x : {'y' : x['x']}, n=10)
+    assert conventional['y'] == 0
+    assert monte_carlo['y'] == 0
+
+
+def test_input_without_uncertainty_entry_raises():
+    indata = {'mean' : {'a' : 1, 'b' : 2}, 'standard_uncertainty' : {'a' : 0.1, 'B' : 0.1}}
+    for function in (uncertainty_functions.calculate_uncertainty, lambda *args : uncertainty_functions.monte_carlo_simulation(*args, 10)):
+        with pytest.raises(KeyError, match='for: b'):
+            function(indata, lambda x : {'y' : x['a'] + x['b']})
+
+
+def test_unknown_distribution_raises_in_monte_carlo():
+    with pytest.raises(ValueError, match="'triangular' for 'x'"):
+        uncertainty_functions.monte_carlo_simulation(_single_input(10, 1, distribution='triangular'), lambda x : {'y' : x['x']}, 10)
+
+
+def test_uniform_distribution_without_standard_uncertainty_uses_limits():
+    indata = _single_input(10, np.nan, distribution='uniform', min=7, max=13)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        conventional, monte_carlo = _both_methods(indata, lambda x : {'y' : x['x']})
+    assert np.isclose(conventional['y'], np.sqrt(3))
+    assert np.isclose(monte_carlo['y'], np.sqrt(3), rtol=0.03)
+
+
+def test_uniform_distribution_with_zero_uncertainty_is_held_fixed():
+    conventional, monte_carlo = _both_methods(
+        _single_input(10, 0, distribution='uniform', min=7, max=13), lambda x : {'y' : x['x']}, n=10)
+    assert conventional['y'] == 0
+    assert monte_carlo['y'] == 0
+
+
+@pytest.mark.parametrize('mean, u', [(10, 1), (12, np.sqrt(3))])
+def test_uniform_distribution_that_does_not_match_its_limits_gives_warning(mean, u):
+    with pytest.warns(UserWarning, match='uniform inputs.*: x'):
+        results = uncertainty_functions.calculate_uncertainty(
+            _single_input(mean, u, distribution='uniform', min=7, max=13), lambda x : {'y' : x['x']})
+    assert np.isclose(results['u']['y'], u)
+
+
+@pytest.mark.parametrize('limits', [{}, {'min' : 7}, {'min' : 13, 'max' : 7}])
+def test_uniform_distribution_without_valid_limits_raises_in_monte_carlo(limits):
+    with pytest.raises(ValueError, match="'uniform', which requires"):
+        uncertainty_functions.monte_carlo_simulation(
+            _single_input(10, 1, distribution='uniform', **limits), lambda x : {'y' : x['x']}, 10)
+
+
+#%% Correlated inputs
+PARALLEL_METERS = {
+    'mean' : {'m1' : 50000, 'm2' : 50000},
+    'standard_uncertainty_percent' : {'m1' : 0.05, 'm2' : 0.05},
+    }
+
+
+@pytest.mark.parametrize('correlation, expected_sum, expected_difference', [
+    ({}, np.sqrt(2)*25, np.sqrt(2)*25),
+    ({'covariance' : {('m1', 'm2') : 506.25}}, np.sqrt(2262.5), np.sqrt(237.5)),
+    ({'correlation' : {('m2', 'm1') : 0.81}}, np.sqrt(2262.5), np.sqrt(237.5)),
+    ({'correlation' : {('m1', 'm2') : -0.81}}, np.sqrt(237.5), np.sqrt(2262.5)),
+    ])
+def test_correlated_parallel_meters(correlation, expected_sum, expected_difference):
+    function = lambda x : {'sum' : x['m1'] + x['m2'], 'difference' : x['m1'] - x['m2']}
+    conventional, monte_carlo = _both_methods(PARALLEL_METERS, function, **correlation)
+    assert np.isclose(conventional['sum'], expected_sum)
+    assert np.isclose(conventional['difference'], expected_difference)
+    assert np.isclose(monte_carlo['sum'], expected_sum, rtol=0.03)
+    assert np.isclose(monte_carlo['difference'], expected_difference, rtol=0.03)
+
+
+def test_fully_correlated_resistors():
+    # Ten resistors of 1000 ohm, each with a standard uncertainty of 0.1 ohm, connected in series. GUM 5.2.2, example
+    names = [f'R{i}' for i in range(1, 11)]
+    indata = {'mean' : {name : 1000 for name in names}, 'standard_uncertainty' : {name : 0.1 for name in names}}
+    function = lambda x : {'R' : sum(x.values())}
+    correlation = {pair : 1 for pair in itertools.combinations(names, 2)}
+
+    assert np.isclose(uncertainty_functions.calculate_uncertainty(indata, function)['u']['R'], 0.316, atol=0.001)
+    conventional, monte_carlo = _both_methods(indata, function, correlation=correlation)
+    assert np.isclose(conventional['R'], 1)
+    assert np.isclose(monte_carlo['R'], 1, rtol=0.03)
+
+
+def test_resistance_and_reactance_with_published_correlations():
+    # Voltage (V), current (A) and phase angle (rad), with the standard uncertainties and correlation coefficients in GUM H.2.
+    # The published inputs are rounded, so the last digit of the results can differ
+    indata = {
+        'mean' : {'V' : 4.9990, 'I' : 19.6610e-3, 'phi' : 1.04446},
+        'standard_uncertainty' : {'V' : 0.0032, 'I' : 0.0095e-3, 'phi' : 0.00075},
+        }
+    correlation = {('V', 'I') : -0.36, ('V', 'phi') : 0.86, ('I', 'phi') : -0.65}
+    function = lambda x : {
+        'R' : x['V']/x['I']*np.cos(x['phi']),
+        'X' : x['V']/x['I']*np.sin(x['phi']),
+        'Z' : x['V']/x['I'],
+        }
+
+    results = uncertainty_functions.calculate_uncertainty(indata, function, correlation=correlation)
+    for output, value, u in (('R', 127.732, 0.071), ('X', 219.847, 0.295), ('Z', 254.260, 0.236)):
+        assert np.isclose(results['value'][output], value, rtol=0, atol=0.002)
+        assert np.isclose(results['u'][output], u, rtol=0, atol=0.002)
+        assert np.isclose(sum(results['contribution'][output].values()), 100)
+
+    _, monte_carlo = _both_methods(indata, function, correlation=correlation)
+    assert np.allclose([monte_carlo[key] for key in 'RXZ'], [0.071, 0.295, 0.236], rtol=0.04)
+
+
+def test_covariance_from_repeated_observations():
+    # The uncertainty is the same as when the outputs are calculated for each observation (GUM 4.1.4 and 5.2.3)
+    a = np.array([10.02, 9.97, 10.05, 9.99, 10.01])
+    b = np.array([5.013, 4.989, 5.017, 4.996, 4.998])
+    covariance_of_means = np.cov(a, b)/len(a)
+    indata = {
+        'mean' : {'a' : a.mean(), 'b' : b.mean()},
+        'standard_uncertainty' : {'a' : np.sqrt(covariance_of_means[0, 0]), 'b' : np.sqrt(covariance_of_means[1, 1])},
+        }
+    results = uncertainty_functions.calculate_uncertainty(
+        indata, lambda x : {'product' : x['a']*x['b'], 'ratio' : x['a']/x['b']}, covariance={('a', 'b') : covariance_of_means[0, 1]})
+    for output, values in (('product', a*b), ('ratio', a/b)):
+        assert np.isclose(results['u'][output], values.std(ddof=1)/np.sqrt(len(a)), rtol=0.01)
+
+
+def test_fully_correlated_inputs_can_cancel():
+    correlation = {('m1', 'm2') : 1}
+    function = lambda x : {'ratio' : x['m1']/x['m2'], 'difference' : x['m1'] - x['m2']}
+    with pytest.warns(UserWarning, match='nearly cancel.*ratio, difference'):
+        results = uncertainty_functions.calculate_uncertainty(PARALLEL_METERS, function, correlation=correlation)
+    assert np.isclose(results['u']['ratio'], 0, atol=1e-6)
+    assert np.isclose(results['u']['difference'], 0, atol=1e-6)
+
+
+def test_contribution_with_correlated_inputs():
+    # y = 2a - b with u = 1 for both and r = 0.8: u^2 = 4 + 1 - 2*0.8*2 = 1.8
+    indata = {'mean' : {'a' : 10, 'b' : 10}, 'standard_uncertainty' : {'a' : 1, 'b' : 1}}
+    results = uncertainty_functions.calculate_uncertainty(
+        indata, lambda x : {'y' : 2*x['a'] - x['b']}, correlation={('a', 'b') : 0.8})
+    assert np.isclose(results['u']['y'], np.sqrt(1.8))
+    assert np.allclose([results['variance']['y'][key] for key in 'ab'], [4, 1])
+    assert np.allclose([results['contribution']['y'][key] for key in 'ab'], [100*2.4/1.8, -100*0.6/1.8])
+
+
+@pytest.mark.parametrize('correlation, message', [
+    ({'covariance' : {('a', 'b') : 1}, 'correlation' : {('a', 'b') : 1}}, 'not both'),
+    ({'correlation' : {'ab' : 1}}, 'must be pairs'),
+    ({'correlation' : {('a', 'q') : 1}}, 'not inputs: q'),
+    ({'correlation' : {('a', 'a') : 1}}, 'input itself'),
+    ({'correlation' : {('a', 'b') : 1, ('b', 'a') : 1}}, 'each pair once'),
+    ({'correlation' : {('a', 'setting') : 1}}, "distribution 'none'"),
+    ({'correlation' : {('a', 'b') : np.nan}}, 'not a finite number'),
+    ({'correlation' : {('a', 'b') : 1.1}}, 'from -1 to 1'),
+    ({'covariance' : {('a', 'b') : 2.1}}, 'cannot be larger'),
+    ({'covariance' : {('a', 'fixed') : 1}}, 'no standard uncertainty'),
+    ({'correlation' : {('a', 'b') : 0.9, ('b', 'c') : 0.9}}, 'all pairs among them'),
+    ])
+def test_invalid_correlation_raises(correlation, message):
+    indata = {
+        'mean' : {'a' : 10, 'b' : 10, 'c' : 10, 'fixed' : 10, 'setting' : 1},
+        'standard_uncertainty' : {'a' : 1, 'b' : 2, 'c' : 1, 'fixed' : 0, 'setting' : np.nan},
+        'distribution' : {'a' : 'normal', 'b' : 'normal', 'c' : 'normal', 'fixed' : 'normal', 'setting' : 'none'},
+        }
+    function = lambda x : {'y' : sum(x.values())}
+    with pytest.raises(ValueError, match=message):
+        uncertainty_functions.calculate_uncertainty(indata, function, **correlation)
+    with pytest.raises(ValueError, match=message):
+        uncertainty_functions.monte_carlo_simulation(indata, function, 10, **correlation)
+
+
+def test_correlation_with_input_without_uncertainty_has_no_effect():
+    indata = {'mean' : {'a' : 10, 'b' : 10}, 'standard_uncertainty' : {'a' : 1, 'b' : np.nan}}
+    conventional, _ = _both_methods(indata, lambda x : {'y' : x['a'] + x['b']}, n=10, correlation={('a', 'b') : 0.5})
+    assert np.isclose(conventional['y'], 1)
+
+
+@pytest.mark.parametrize('settings, message', [
+    ({'distribution' : {'a' : 'normal', 'b' : 'uniform'}, 'min' : {'b' : 5}, 'max' : {'b' : 15}}, "must have distribution 'normal'"),
+    ({'min' : {'a' : 6}}, 'less than 5 standard uncertainties'),
+    ])
+def test_monte_carlo_with_correlated_inputs_requires_normal_distribution(settings, message):
+    indata = {'mean' : {'a' : 10, 'b' : 10}, 'standard_uncertainty' : {'a' : 1, 'b' : 10/np.sqrt(12)}, **settings}
+    with pytest.raises(ValueError, match=message):
+        uncertainty_functions.monte_carlo_simulation(indata, lambda x : {'y' : x['a'] + x['b']}, 10, correlation={('a', 'b') : 0.5})
+
+
+def test_correlation_does_not_change_samples_of_other_monte_carlo_simulations():
+    indata = {'mean' : {'a' : 10, 'b' : 10}, 'standard_uncertainty' : {'a' : 1, 'b' : 2}}
+    samples = []
+    for correlation in (None, {}, {('a', 'b') : 0}):
+        np.random.seed(1)
+        samples.append(uncertainty_functions.monte_carlo_simulation(indata, dict, 5, correlation=correlation))
+    np.random.seed(1)
+    expected = pd.DataFrame({'a' : np.random.normal(10, 1, 5), 'b' : np.random.normal(10, 2, 5)})
+    for sample in samples:
+        pd.testing.assert_frame_equal(sample, expected)
+
+
+# %% Functions that modify their input, and outputs that are not Python floats
+
+def test_function_that_modifies_its_input():
+    def double(x):
+        return {'y': 2*x.pop('x')}
+
+    indata = {'mean': {'x': 100.0}, 'standard_uncertainty': {'x': 1.0}}
+    assert uncertainty_functions.calculate_uncertainty(indata, double)['u']['y'] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize('function', [
+    lambda x: {'y': np.float16(x['x'])},
+    lambda x: {'y': np.uint8(200 - x['x'])},
+])
+def test_numpy_output_types(function):
+    indata = {'mean': {'x': 100.0}, 'standard_uncertainty': {'x': 1.0}}
+    assert uncertainty_functions.calculate_uncertainty(indata, function)['u']['y'] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize('missing', [None, pd.NA])
+def test_missing_output_does_not_affect_other_outputs(missing):
+    indata = {'mean': {'x': 3.0}, 'standard_uncertainty': {'x': 1.0}}
+    res = uncertainty_functions.calculate_uncertainty(indata, lambda x: {'a': missing, 'b': x['x']})
+    assert np.isnan(res['u']['a'])
+    assert res['u']['b'] == pytest.approx(1.0)
+
+
+def test_uniform_distribution_with_equal_limits_is_held_fixed():
+    indata = {'mean': {'x': 5.0}, 'standard_uncertainty': {}, 'distribution': {'x': 'uniform'}, 'min': {'x': 5.0}, 'max': {'x': 5.0}}
+    assert uncertainty_functions.calculate_uncertainty(indata, dict)['u']['x'] == 0
+    assert (uncertainty_functions.monte_carlo_simulation(indata, dict, 5)['x'] == 5.0).all()
+
+
+# %% Full correlation
+
+def test_small_independent_uncertainty_remains_when_correlated_inputs_cancel():
+    indata = {'mean': {'a': 0.0, 'b': 0.0, 'c': 0.0}, 'standard_uncertainty': {'a': 1.0, 'b': 1.0, 'c': 1e-7}}
+    with pytest.warns(UserWarning, match='nearly cancel'):
+        res = uncertainty_functions.calculate_uncertainty(
+            indata, lambda x: {'y': x['a'] - x['b'] + x['c']}, correlation={('a', 'b'): 1})
+    assert res['u']['y'] == pytest.approx(1e-7, rel=1e-6)
+    assert res['contribution']['y']['c'] == pytest.approx(100)
+
+
+def test_monte_carlo_with_full_correlation_has_no_independent_noise():
+    names = [f'x{i}' for i in range(10)]
+    indata = {'mean': dict.fromkeys(names, 0.0), 'standard_uncertainty': dict.fromkeys(names, 1.0)}
+    np.random.seed(123)
+    res = uncertainty_functions.monte_carlo_simulation(
+        indata, lambda x: {'y': x['x0'] - x['x1']}, 200, correlation=dict.fromkeys(itertools.combinations(names, 2), 1.0))
+    assert res['y'].abs().max() < 1e-13
+
+
+def test_correlation_close_to_one_is_not_full_correlation():
+    indata = {'mean': {'a': 0.0, 'b': 0.0}, 'standard_uncertainty': {'a': 1.0, 'b': 1.0}}
+    with pytest.warns(UserWarning, match='nearly cancel'):
+        res = uncertainty_functions.calculate_uncertainty(
+            indata, lambda x: {'y': x['a'] - x['b']}, correlation={('a', 'b'): 1 - 5e-13})
+    assert res['u']['y'] == pytest.approx(1e-6, rel=1e-3)
+
+
+# %% Inputs that are numpy numbers
+
+def test_low_precision_input():
+    indata = {'mean': {'x': np.float32(100.0525)}, 'standard_uncertainty': {'x': 0.01}}
+    res = uncertainty_functions.calculate_uncertainty(indata, lambda x: {'y': x['x'] + 1e6})
+    assert res['u']['y'] == pytest.approx(0.01, rel=1e-4)
+
+
+def test_numpy_input_is_still_a_numpy_number_when_it_is_perturbed():
+    indata = {'mean': {'x': np.float64(2.0)}, 'standard_uncertainty': {'x': 0.01}}
+    types = []
+    uncertainty_functions.calculate_uncertainty(indata, lambda x: types.append(type(x['x'])) or {'y': x['x']})
+    assert types == [np.float64, np.float64]
+
+
+#%% Functions that reuse their output, and input that can be a mistake
+def _one_input(mean=10, **entries):
+    return {'mean' : {'x' : mean}, **{key : {'x' : value} for key, value in entries.items()}}
+
+
+@pytest.mark.parametrize('as_array', [False, True])
+def test_function_that_returns_the_same_object_in_every_call(as_array):
+    output = {'y' : np.zeros(1) if as_array else 0.0}
+
+    def function(x):
+        if as_array:
+            output['y'][0] = x['x']
+        else:
+            output['y'] = x['x']
+        return output
+
+    indata = _one_input(standard_uncertainty=1)
+    results = uncertainty_functions.calculate_uncertainty(indata, function)
+    assert np.allclose([np.asarray(results[key]['y'], dtype=float).item() for key in ('value', 'u', 'U_perc')], [10, 1, 20])
+
+    np.random.seed(1)
+    draws = uncertainty_functions.monte_carlo_simulation(indata, function, 1000)
+    assert np.isclose(np.std([np.asarray(value).item() for value in draws['y']]), 1, rtol=0.1)
+
+
+@pytest.mark.parametrize('calculate', [
+    uncertainty_functions.calculate_uncertainty,
+    lambda indata, function : uncertainty_functions.monte_carlo_simulation(indata, function, 3),
+    ])
+def test_warning_for_input_that_can_be_a_mistake(calculate):
+    function = lambda x : {'y' : x['x']}
+
+    indata = _one_input(standard_uncertainty=0.5)
+    indata['standard_uncertainty_percent'] = {'X' : 20}
+    indata['distribution'] = {'Y' : 'none'}
+    indata['min'] = {'Z' : None}
+    with pytest.warns(UserWarning, match="not in 'mean': 'X' in 'standard_uncertainty_percent', 'Y' in 'distribution'.$"):
+        calculate(indata, function)
+
+    with pytest.warns(UserWarning, match='mean of 0 and an uncertainty only in %.*: x'):
+        calculate(_one_input(mean=0, standard_uncertainty_percent=20), function)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        calculate(_one_input(mean=0, standard_uncertainty_percent=20, standard_uncertainty=0), function)
+        calculate(_one_input(mean=0, standard_uncertainty_percent=20, distribution='none'), function)
+        calculate(_one_input(mean=0, standard_uncertainty_percent=0), function)
+
+
+def test_misspelled_name_is_shown_when_the_uncertainty_is_missing():
+    indata = {'mean' : {'x' : 10}, 'standard_uncertainty' : {'X' : 1}}
+    with pytest.raises(KeyError, match="for: x.*'X' in 'standard_uncertainty'"):
+        uncertainty_functions.calculate_uncertainty(indata, lambda x : {'y' : x['x']})
+
+
+def test_monte_carlo_limits_that_cannot_be_met():
+    with pytest.warns(UserWarning, match="Too few samples of 'x'.*min 20"):
+        draws = uncertainty_functions.monte_carlo_simulation(
+            _one_input(standard_uncertainty=0.5, min=20), lambda x : {'y' : x['x']}, 3)
+    assert draws['y'].isna().all()
+
+
+def test_function_that_does_not_return_a_dictionary():
+    indata = _one_input(standard_uncertainty=1)
+    with pytest.raises(TypeError, match='must return a dictionary.*not int'):
+        uncertainty_functions.calculate_uncertainty(indata, lambda x : x['x'])
+    assert uncertainty_functions.monte_carlo_simulation(indata, lambda x : x['x'], 3).shape == (3, 1)
+
+
+def test_sensitivity_of_setting_with_blank_distribution():
+    def function(x):
+        if x['setting'] not in (0, 1):
+            raise ValueError('The setting must be 0 or 1')
+        return {'y' : 2*x['x']}
+
+    indata = {
+        'mean' : {'x' : 10, 'setting' : 1},
+        'standard_uncertainty' : {'x' : 1, 'setting' : np.nan},
+        'distribution' : {'x' : 'normal', 'setting' : np.nan},
+        }
+    results = uncertainty_functions.calculate_sensitivity_coefficients(indata, function)['absolute_sensitivity_coefficients']
+    assert np.isclose(results['x']['y'], 2)
+    assert results['setting']['y'] == 0

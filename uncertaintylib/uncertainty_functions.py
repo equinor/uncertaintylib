@@ -23,68 +23,113 @@ SOFTWARE.
 
 
 import copy
+import warnings
+
 import pandas as pd
 import numpy as np
 import scipy.stats
 
-from typing import Callable, Dict, Any, Optional
+from collections.abc import Mapping
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 #%% Uncertainty functions
-def calculate_uncertainty(indata: dict, function: Callable[[dict], dict]) -> dict:
+def calculate_uncertainty(
+    indata: dict,
+    function: Callable[[dict], dict],
+    *,
+    covariance: Optional[Mapping[Tuple[str, str], float]] = None,
+    correlation: Optional[Mapping[Tuple[str, str], float]] = None,
+    step_percent: Optional[float] = None
+) -> dict:
     """
     Analyze the uncertainty of output parameters for a given function and input data.
-    The method used is the method described as "Determining combined standard uncertainty" for "Uncorrelated input quantities" 
-    given in chapter 5 in "JCGM 100:2008 Evaluation of measurement data — Guide to the expression of uncertainty in measurement"
-    The equation in use is equation (10) in chapter 5.1.2. 
+    The method used is the method described in chapter 5 "Determining combined standard uncertainty" in
+    "JCGM 100:2008 Evaluation of measurement data — Guide to the expression of uncertainty in measurement" (GUM).
+    For uncorrelated input quantities the equation in use is equation (10) in chapter 5.1.2. If 'covariance' or 'correlation'
+    is given, it is equation (13) in chapter 5.2.2, or its equivalent (16) for correlation coefficients.
 
     Handling of standard uncertainty:
         Both 'standard_uncertainty' and 'standard_uncertainty_percent' can be given. If only one is given, it will use that one. 
         However, If both are given, the code will use the largest of the two (in absolute values). 
 
+        An input with a blank (None or nan) standard uncertainty is held fixed at its mean and does not contribute, with one
+        exception: if its distribution is 'uniform' and 'min' and 'max' are given, the standard uncertainty is
+        (max - min)/sqrt(12) (GUM 4.3.7).
+
     Parameters
     ----------
     indata : dict
-        A dictionary that holds the following required keys:
+        A dictionary that holds the following keys. At least one of 'standard_uncertainty' and 'standard_uncertainty_percent' is required:
             'mean' : dict
                 A dictionary that holds the mean values for each input parameter.
             'standard_uncertainty' : dict
-                A dictionary that holds the standard uncertainty values for each input parameter.
+                A dictionary that holds the standard uncertainty values for each input parameter, in the same unit as the mean.
             'standard_uncertainty_percent': dict
                 A dictionary that holds the percentage standard uncertainty for each input parameter.
+            'distribution' : dict, optional
+                A dictionary that holds the distribution of each input parameter. Parameters set to 'none' are held fixed. A blank
+                entry means 'normal' if the parameter has a standard uncertainty; otherwise the parameter is held fixed.
+            'min', 'max' : dict, optional
+                Limits for each input parameter. Used here only for the standard uncertainty of 'uniform' inputs (see above).
     function : callable
         A function that takes an input dictionary and returns a dictionary of output parameters.
+    covariance : dict, optional
+        Covariances between input parameters, given only for the pairs that are correlated, for example {('m1', 'm2'): 506.25}.
+        The unit is the unit of the first input multiplied by the unit of the second. Default is no covariance.
+        Give each pair once; the order of the names in the pair does not matter.
+    correlation : dict, optional
+        Correlation coefficients (from -1 to 1) between input parameters, given only for the pairs that are correlated, for
+        example {('m1', 'm2'): 0.81}. This is an alternative to 'covariance'; only one of them can be given.
+        The two are related by covariance = correlation * u1 * u2 (GUM equation (14)).
+    step_percent : float, optional
+        Fixed perturbation of each input, in % of its mean. By default the perturbation follows the standard uncertainty of
+        the input; see calculate_sensitivity_coefficients.
 
     Returns
     -------
     dict
         A dictionary with the following keys and values:
-            'varians' : dict
-                A dictionary of nested dictionaries that holds the varians for each input parameter for each output parameter.
+            'value' : dict
+                A dictionary with the value of each output parameter, calculated from the mean values.
+            'variance' : dict
+                A dictionary of nested dictionaries that holds the variance caused by each input parameter alone, for each output parameter.
             'contribution' : dict
-                A dictionary of nested dictionaries that contains the percentage contribution of each input variable to the uncertainty in each output variable.
+                A dictionary of nested dictionaries that contains the percentage contribution of each input variable to the variance of each
+                output variable. The contributions sum to 100 %. With correlated inputs, the covariance term of a pair is divided equally
+                between the two inputs, and a contribution can be negative or above 100 %. This division is a convention; it is not
+                defined by GUM.
             'u' : dict
                 A dictionary of the Combined Standard Uncertainty (u) for each output parameter.
             'U' : dict
-                A dictionary of the Expanded Uncertainty (95% confidence level)(U,k=2) for each output parameter.
+                A dictionary of the Expanded Uncertainty (U, k=2) for each output parameter.
             'U_perc' : dict
-                A dictionary of the Relative Expanded Uncertainty (95% confidence level)(U, k=2) for each output parameter, in %.
+                A dictionary of the Relative Expanded Uncertainty (U, k=2) for each output parameter, in %.
 
+    Notes
+    -----
+    k=2 corresponds to a level of confidence of approximately 95 % when the output is approximately normally distributed and its
+    standard uncertainty is well determined (GUM 6.3.3).
+
+    'u', 'U', 'U_perc' and 'contribution' are nan for an output that is not a finite number at the mean values, and for an output
+    where a sensitivity coefficient cannot be calculated because the function does not return a finite number for perturbed inputs.
+    The latter also gives a warning.
     """
-    
-        
-    #retrieve the standard uncertainty to be used in the uncertainty calculation
-    #It will use the largest value of the standard uncertainty and the percentage standard uncertainty (if both are given). 
-    #If not, it will use the one that is given
-    standard_uncertainty_used = standard_uncertainty_selector(indata) 
-    
-    
-    # baseline_results = function(indata['mean']) #Calculate baseline results individually. However, these are also calculated when calculating sensitivity coefficients. Have therefore commented out this line, to improve calculation speed
-    
-    #Calculate absolute and relative sensitivity coefficients.
-    #Baseline results are also calculated. That is the results by using the original input values (without perturbations)
-    sensitivity_results = calculate_sensitivity_coefficients(indata, function)
+
+    inputs = _resolve_inputs(indata)
+    _require_uncertainties(indata, inputs)
+    _warn_about_inputs(indata, inputs)
+    correlations = _resolve_correlations(covariance, correlation, inputs)
+
+    #Inputs that do not contribute to the uncertainty are not perturbed
+    active_inputs = [name for name, item in inputs.items() if item.is_active]
+    sensitivity_results = _perturb_inputs(
+        mean=indata['mean'],
+        inputs=inputs,
+        names=active_inputs,
+        function=function,
+        step_percent=step_percent,
+        )
     abs_sensitivity_coefficients = sensitivity_results['absolute_sensitivity_coefficients']
-    rel_sensitivity_coefficients = sensitivity_results['relative_sensitivity_coefficients']
     baseline_results = sensitivity_results['baseline_results']
     
     #Nested dictionary of variance for each input parameter for each output parameter
@@ -93,43 +138,72 @@ def calculate_uncertainty(indata: dict, function: Callable[[dict], dict]) -> dic
     #Dictionary of Combined Standard Uncertainty (u) for each output parameter
     u = {}
     
-    #Dictionary of Expanded Uncertainty (95% confidence level)(U,k=2) for each output parameter
+    #Dictionary of Expanded Uncertainty (U,k=2) for each output parameter
     U = {}
     
-    #Dictionary of Relative Expanded Uncertainty (95% confidence level)(U, k=2) for each output parameter, in %
+    #Dictionary of Relative Expanded Uncertainty (U, k=2) for each output parameter, in %
     U_perc = {}
     
     #Dictionary containing the percentage contribution of each input variable to the uncertainty in an output variable
     #The contribution is calculated as the % in variance
     contribution = {}
     
+    #With correlated inputs, the variance is calculated as a sum of squares of independent components. This is the same as the sum over
+    #pairs in GUM equation (16), but without subtraction of nearly equal numbers
+    correlated_names = _names_in_pairs(correlations)
+    factor = _correlation_factor(correlations)
+    nearly_cancelled_outputs = []
+
     for output in baseline_results:
-        output_variance = {}
-        #Calculate the variance of each contributor to the uncertainty
-        for in_parameter in abs_sensitivity_coefficients:
-            #Handle case where the standard uncertainty of the input parameter is nan (for example for settings), or the sensitivity coefficient is nan
-            if np.isnan(standard_uncertainty_used[in_parameter]) or np.isnan(abs_sensitivity_coefficients[in_parameter][output]):
-                var = 0.0
-            else:
-                var = (abs_sensitivity_coefficients[in_parameter][output] * standard_uncertainty_used[in_parameter])**2
-            output_variance[in_parameter] = var
+        #Effect of one standard uncertainty in each input on the output, with sign. Zero for inputs that are held fixed
+        effect = {name : 0.0 for name in inputs}
+        for name in active_inputs:
+            effect[name] = abs_sensitivity_coefficients[name][output]*inputs[name].u
+
+        output_variance = {name : value*value for name, value in effect.items()}
+
+        #Share of the total variance: the variance of the input alone, and half of each covariance term it is part of
+        share = dict(output_variance)
+        if correlations:
+            correlated_effects = np.array([effect[name] for name in correlated_names])
+            components = correlated_effects @ factor
+            #Components that cancel within rounding error are zero
+            rounding_error = 4*len(correlated_names)*np.finfo(float).eps*(np.abs(correlated_effects) @ np.abs(factor))
+            components[np.abs(components) <= rounding_error] = 0.0
+            share.update(zip(correlated_names, (correlated_effects*(factor @ components)).tolist()))
+
+        total_variance = sum(share.values())
+        if correlations and total_variance < 0.05**2*sum(output_variance.values()):
+            nearly_cancelled_outputs.append(output)
+
+        value = _output_number(baseline_results[output])
+        if not np.isfinite(value):
+            total_variance = np.nan
+            output_variance.update({name : np.nan for name in active_inputs})
+
         variance[output] = output_variance
         #Calculate Combined Standard Uncertainty
-        u[output] = np.sqrt(sum(output_variance.values()))
-        #Calculate Expanded Uncertainty (95% confidence level)(U,k=2)
+        u[output] = np.sqrt(total_variance)
+        #Calculate Expanded Uncertainty (U,k=2)
         U[output] = u[output]*2
-        #Calculate Relative Expanded Uncertainty (95% confidence level)(U, k=2)
-        if np.isnan(baseline_results[output]) or baseline_results[output]==0.0:
+        #Calculate Relative Expanded Uncertainty (U, k=2)
+        if np.isnan(value) or value==0.0:
             U_perc[output] = np.nan
         else:
-            U_perc[output] = 100*U[output]/abs(baseline_results[output])
+            U_perc[output] = 100*U[output]/abs(value)
         #Calculate uncertainty contribution using the sigma-normalized derivatives (eq 1.12 in Saltelli, A., et al. (2008). Global sensitivity analysis: the primer, John Wiley & Sons.)
-        #First check if the sum of the variances is zero, which will give a divide by zero error
-        #This can for example be the case if all sensitivity coefficients are 0
-        if sum(output_variance.values())==0:
-            contribution[output] = {key : np.nan for key in output_variance}
+        #The contribution is not defined if the total variance is zero, for example if all sensitivity coefficients are 0
+        if total_variance==0 or np.isnan(total_variance):
+            contribution[output] = {name : np.nan for name in inputs}
         else:    
-            contribution[output] = {key : 100*val/sum(output_variance.values()) for key, val in output_variance.items()}
+            contribution[output] = {name : 100*share[name]/total_variance for name in inputs}
+
+    if nearly_cancelled_outputs:
+        warnings.warn(
+            'The correlated inputs nearly cancel each other in: ' + _listing(nearly_cancelled_outputs) + '. The combined standard '
+            'uncertainty is less than 5 % of what it is without correlation, and can be dominated by errors in the numerical '
+            'differentiation. Check it with monte_carlo_simulation, using the same covariance or correlation.',
+            stacklevel=2)
 
     return {'value' : baseline_results,
             'variance' : variance, 
@@ -140,33 +214,48 @@ def calculate_uncertainty(indata: dict, function: Callable[[dict], dict]) -> dic
 
 
 
-def calculate_sensitivity_coefficients(indata: dict, function: Callable[[dict], dict]) -> dict:
+def calculate_sensitivity_coefficients(
+    indata: dict,
+    function: Callable[[dict], dict],
+    *,
+    step_percent: Optional[float] = None
+) -> dict:
     """
     Calculate the absolute and relative sensitivity coefficients for input parameters to a given function.
     
     If an input parameter is set to distribution = 'none', the sensitivity coefficients will be 0 for this variable. 
     This will for example be the case for settings used as input to the function, where values can be 0,1,2 etc. 
+
+    The derivatives are one-sided: one input at a time is perturbed, and the change in the outputs is divided by the perturbation.
+    The perturbation is one standard uncertainty, limited to the range from 0.01 % to 1 % of the mean. If 1 % of the standard
+    uncertainty is more than 1 % of the mean (a mean at or near zero), the perturbation is 1 % of the standard uncertainty.
+    An input without a standard uncertainty is perturbed by 1 % of its mean (0.0001 if the mean is zero).
     
     Parameters
     ----------
     indata : dict
         A dictionary containing the input parameters, standard uncertainties, distribution, minimum and maximum values.
-        The dictionary must have the following keys:
+        The dictionary must have the key 'mean'. The other keys are optional:
 
         - 'mean' : dict
           A dictionary that holds the mean values for each input parameter.
         - 'standard_uncertainty' : dict
-          A dictionary that holds the standard uncertainty values for each input parameter.
+          A dictionary that holds the standard uncertainty values for each input parameter. Used to select the perturbation.
         - 'standard_uncertainty_percent': dict
-          A dictionary that holds the percentage standard uncertainty for each input parameter.
+          A dictionary that holds the percentage standard uncertainty for each input parameter. Used to select the perturbation.
         - 'distribution' : dict, optional 
-          A dictionary that holds the distribution used for each parameter. Default is 'normal'
+          A dictionary that holds the distribution used for each parameter. A blank entry for a parameter without a standard
+          uncertainty has the same effect as 'none'. Other values have no effect here.
         - 'min': dict, optional
           A dictionary that holds the minimum values for each input parameter. Not specified if missing.
         - 'max': dict, optional
           A dictionary that holds the maximum values for each input parameter. Not specified if missing.
     function : callable
         A function that takes an input dictionary and returns a dictionary of output parameters.
+    step_percent : float, optional
+        Fixed perturbation of each input, in % of its mean (0.0001 if the mean is zero). It replaces the default perturbation.
+        Use for example step_percent=1 for functions with a coarse numerical resolution, such as rounded outputs or iterative
+        solvers with a relative tolerance of about 1e-5 or coarser.
 
     Returns
     -------
@@ -179,92 +268,42 @@ def calculate_sensitivity_coefficients(indata: dict, function: Callable[[dict], 
           A dictionary of relative sensitivity coefficients (percentage change in output / percentage change in input) for each input parameter (key) with respect to each output parameter (sub-key).
         - 'baseline_results': dict
           A dictionary of output values for the original inputs (given by the 'mean' input dictionary)
+
+    Notes
+    -----
+    If an output is a finite number at the mean values but not for the perturbed input, the function is evaluated once more with the
+    perturbation in the opposite direction. If that does not give a finite number either, or the function raises an exception in
+    that extra evaluation, the sensitivity coefficient is nan. A warning lists the outputs.
+
+    Give a small difference between two large values (for example a differential pressure) as an input of its own, rather than
+    letting the function subtract the two values. The derivative is then more accurate.
     """
-    
-    input_dict = indata['mean']
-    
-    # Create a copy of the input dictionary so we can modify it safely
-    input_dict_copy = copy.deepcopy(input_dict)
 
-    # Calculate the output of the function for the original inputs
-    original_output = function(input_dict_copy)
+    inputs = _resolve_inputs(indata)
+    distributions = indata.get('distribution', {})
 
-    # Create dictionaries to hold the sensitivity coefficients
-    abs_sensitivity_coefficients = {}
-    rel_sensitivity_coefficients = {}
+    def is_held_fixed(name, item):
+        has_blank_distribution = name in distributions and not item.has_named_distribution
+        return item.distribution == 'none' or (has_blank_distribution and not item.u > 0)
 
-    # Loop over each input variable
-    for input_var in input_dict_copy:
-
-            # Create a copy of the original input dictionary
-            input_dict_copy2 = copy.deepcopy(input_dict)
-            
-            if 'distribution' in indata: # Check if the distribution is nan (blank), in which the distribution will be set to 'none'
-                if type(indata['distribution'][input_var]) is float and np.isnan(indata['distribution'][input_var]):
-                    indata['distribution'][input_var]='none'
-            
-            #Check if distribution is set to None. In that case, the sensitivity of that parameter is set to 0. 
-            #This is done to handle functions that uses settings as input (for example 0 and 1), and that would crash if these values are perturbed
-            if 'distribution' in indata and indata['distribution'][input_var].lower()=='none':                
-                # Add both sensitivities to their respective dictionaries
-                abs_sensitivity_coefficients[input_var] = {key : 0.0 for key in original_output}
-                rel_sensitivity_coefficients[input_var] = {key : 0.0 for key in original_output}
-            
-            else:
-                
-    
-                # Calculate the output with a small perturbation to the input
-                perturbation = input_dict_copy2[input_var]*1.01 - input_dict_copy2[input_var] #  # a small perturbation
-                
-                if perturbation == 0.0:
-                    perturbation = 0.0001
-                
-                input_dict_copy2[input_var] += perturbation
-                
-                #Calculate perturbed output
-                perturbed_output = function(input_dict_copy2)
-        
-                # Calculate the sensitivity coefficient for this input variable (as a scalar)
-                abs_sensitivity_coefficients[input_var] = {}
-                rel_sensitivity_coefficients[input_var] = {}
-                original_input_value = input_dict_copy[input_var]
-                
-                for key in original_output:                
-                    # Calculate the percent change in the input variable caused by the perturbation
-                    #If original_input_value is 0, return nan
-                    if original_input_value==0.0:
-                        percent_change = np.nan
-                    else:
-                        percent_change = perturbation / original_input_value * 100
-        
-                    # Calculate the absolute sensitivity coefficient for this input variable and output variable
-                    abs_sensitivity_coefficient = (
-                        perturbed_output[key] - original_output[key]
-                    ) / perturbation
-        
-                    # Calculate the relative sensitivity coefficient for this input variable and output variable
-                    if original_output[key]==0.0:
-                        rel_sensitivity_coefficient = np.nan
-                    else:
-                        percent_output_change = 100*(perturbed_output[key] - original_output[key])/original_output[key]
-                        rel_sensitivity_coefficient = percent_output_change/percent_change
-        
-        
-                    # Add both sensitivities to their respective dictionaries
-                    abs_sensitivity_coefficients[input_var][key] = abs_sensitivity_coefficient
-                    rel_sensitivity_coefficients[input_var][key] = rel_sensitivity_coefficient
-
-    results = {
-        'absolute_sensitivity_coefficients' : abs_sensitivity_coefficients,
-        'relative_sensitivity_coefficients' : rel_sensitivity_coefficients,
-        'baseline_results' : original_output        
-        }
-
-    return results
+    return _perturb_inputs(
+        mean=indata['mean'],
+        inputs=inputs,
+        names=[name for name, item in inputs.items() if not is_held_fixed(name, item)],
+        function=function,
+        step_percent=step_percent,
+        )
 
 
 
-def monte_carlo_simulation(mc_input: dict, function: Callable[[dict], dict], n: int) -> pd.DataFrame:
+def monte_carlo_simulation(
+    mc_input: dict,
+    function: Callable[[dict], dict],
+    n: int,
+    *,
+    covariance: Optional[Mapping[Tuple[str, str], float]] = None,
+    correlation: Optional[Mapping[Tuple[str, str], float]] = None
+) -> pd.DataFrame:
     """
     Runs a Monte Carlo simulation for the given input arguments and the provided function and returns the evaluation of the function 
     with Monte Carlo data as a pandas DataFrame.
@@ -273,12 +312,14 @@ def monte_carlo_simulation(mc_input: dict, function: Callable[[dict], dict], n: 
         The input standard uncertainty is used as standard deviation when generating distributions of the input parameters used in the monte carlo. 
         Both 'standard_uncertainty' and 'standard_uncertainty_percent' can be given. If only one is given, it will use that one. 
         However, If both are given, the code will use the largest of the two (in absolute values). 
-        
+
+        An input with a blank (None or nan) standard uncertainty is held fixed at its mean, unless its distribution is 'uniform'
+        and 'min' and 'max' are given.
 
     Parameters
     ----------
     mc_input : dict
-        A nested dictionary containing the following sub-dictionaries:
+        A nested dictionary containing the following sub-dictionaries. At least one of 'standard_uncertainty' and 'standard_uncertainty_percent' is required:
             'mean' : dict
                 A dictionary with input parameter names as keys and mean values as values.
             'standard_uncertainty' : dict
@@ -289,7 +330,9 @@ def monte_carlo_simulation(mc_input: dict, function: Callable[[dict], dict], n: 
                 A dictionary with input parameter names as keys and distribution types ('normal', 'uniform', or 'none') as values. Default is 'normal'.
                     - 'normal': Generates random samples using a normal distribution with input parameter mean and standard uncertainty value.
                     - 'uniform': Generates random samples using a uniform distribution with input parameter minimum and maximum values.
+                      The mean and the standard uncertainty are not used, except that a standard uncertainty of 0 holds the parameter fixed at its mean.
                     - 'none': Generates a fixed value with input parameter mean.
+                    - blank (None, nan or ''): 'normal' if the parameter has a standard uncertainty, otherwise 'none'.
             'min' : dict, optional
                 A dictionary with input parameter names as keys and minimum values for each parameter as values, in the same unit as 'mean'. 
                 A value of None or nan means no minimum limit. If not present in 'mc_input', the distribution will not be truncated at a minimum value.
@@ -300,71 +343,70 @@ def monte_carlo_simulation(mc_input: dict, function: Callable[[dict], dict], n: 
         The function to be evaluated
     n : int
         The number of Monte Carlo perturbations to run
+    covariance : dict, optional
+        Covariances between input parameters, given only for the pairs that are correlated, for example {('m1', 'm2'): 506.25}.
+        See calculate_uncertainty. The correlated inputs are sampled from a joint normal distribution, so their distribution must
+        be 'normal', and any 'min' and 'max' for them must be at least 5 standard uncertainties from the mean.
+    correlation : dict, optional
+        Correlation coefficients (from -1 to 1) between input parameters, for example {('m1', 'm2'): 0.81}. This is an alternative
+        to 'covariance'; only one of them can be given.
 
     Returns
     -------
     pd.DataFrame
         A DataFrame of the function evaluations with Monte Carlo data generated from the provided parameters
 
+    Raises
+    ------
+    ValueError
+        If a parameter that is to be sampled has an unknown distribution, or is 'uniform' without valid 'min' and 'max' values.
+        If 'covariance' or 'correlation' is not valid.
+
     """
-    
-    #retrieve the standard uncertainty to be used in the uncertainty calculation
-    #It will use the largest value of the standard uncertainty and the percentage standard uncertainty (if both are given). 
-    #If not, it will use the one that is given
-    standard_uncertainty_used = standard_uncertainty_selector(mc_input) 
-    
+
+    inputs = _resolve_inputs(mc_input)
+    _require_uncertainties(mc_input, inputs)
+    _warn_about_inputs(mc_input, inputs)
+    correlations = _resolve_correlations(covariance, correlation, inputs)
     
     # Generate all input data first
-    random_input_data = {}
-    for input_var in mc_input['mean']:
-        mean = mc_input['mean'][input_var]
-        stddev = standard_uncertainty_used[input_var]
-        
-        #set distribution. If not given, defaults to normal distribution
-        if 'distribution' in mc_input and type(mc_input['distribution'][input_var])==str:
-            distribution=mc_input['distribution'][input_var].lower()
-        else:
-            distribution = 'normal'
-        
-        #Get minimum and maximum values. If not present, or set to None or nan, these values are set to infinity
-        if 'min' in mc_input and mc_input['min'][input_var] is not None and not np.isnan(mc_input['min'][input_var]):
-            min_value = mc_input['min'][input_var]
-        else:
-            min_value = -np.inf
-        
-        if 'max' in mc_input and mc_input['max'][input_var] is not None and not np.isnan(mc_input['max'][input_var]):
-            max_value = mc_input['max'][input_var]
-        else:
-            max_value = np.inf
+    random_input_data = _generate_correlated_normal_distributions(inputs, correlations, n) if correlations else {}
+    for input_var, item in inputs.items():
+        if input_var in random_input_data:
+            continue
 
-
-        if stddev == 0:
-            # If standard uncertainty is zero, use the mean value directly (no need to generate a sample)
-            random_input_data[input_var] = np.full(n, mean)
+        if item.distribution == 'none' or not item.u > 0 or (item.distribution == 'normal' and np.isnan(item.mean)):
+            # Held fixed: use the mean value directly (no need to generate a sample)
+            random_input_data[input_var] = np.full(n, mc_input['mean'][input_var])
+        elif item.distribution == 'normal':
+            random_input_data[input_var] = generate_normal_distribution(
+                item.mean, 
+                item.u, 
+                n, 
+                lower_boundary=item.lower, 
+                upper_boundary=item.upper
+                )
+            if n > 0 and np.all(np.isnan(random_input_data[input_var])):
+                warnings.warn(
+                    f"Too few samples of '{input_var}' are within its limits, so all its samples are nan. Check 'min' and 'max' "
+                    f"against the mean and the standard uncertainty (mean {item.mean:g}, standard uncertainty {item.u:g}, "
+                    f"min {item.lower:g}, max {item.upper:g}).",
+                    stacklevel=2)
+        elif item.distribution == 'uniform':
+            if not item.has_uniform_limits:
+                raise ValueError(
+                    f"The distribution of '{input_var}' is 'uniform', which requires finite 'min' and 'max' values with min <= max.")
+            random_input_data[input_var] = np.random.uniform(low=item.lower, high=item.upper, size=n)
         else:
-            if distribution == 'normal':
-
-                random_input_data[input_var] = generate_normal_distribution(
-                    mean, 
-                    stddev, 
-                    n, 
-                    lower_boundary=min_value, 
-                    upper_boundary=max_value
-                    )
-
-            elif distribution == 'uniform':
-                # Generate random sample using uniform distribution
-                random_input_data[input_var] = np.random.uniform(low=min_value, high=max_value, size=n)
-            
-            elif distribution == 'none':
-                random_input_data[input_var] = np.full(n,mean)
+            raise ValueError(
+                f"Unknown distribution '{item.distribution}' for '{input_var}'. Use 'normal', 'uniform' or 'none'.")
 
     # Loop through all input data and evaluate function
     output_dicts = []
     for i in range(n):
         random_input_dict = {input_var: random_input_data[input_var][i] for input_var in mc_input['mean']}
-        output_dict = function(random_input_dict)
-        output_dicts.append(output_dict)
+        output = function(random_input_dict)
+        output_dicts.append(_copy_output(output) if isinstance(output, Mapping) else output)
 
     # Combine output dictionaries into a single dataframe
     output_df = pd.DataFrame(output_dicts)
@@ -420,6 +462,388 @@ def combined_standard_uncertainty(u_xi: Dict[str, float], ci: Optional[Dict[str,
 
 
 #%% Helping functions - used by the uncertainty functions
+class _Input(NamedTuple):
+    """One input parameter, as used by both the conventional and the Monte Carlo calculation."""
+    mean: float                  # nan if the mean is missing or not a number
+    u: float                     # standard uncertainty in the unit of the mean; nan if it is missing
+    distribution: str            # lower case; 'normal' if it is blank or not given
+    has_named_distribution: bool # False if the distribution is blank or not given
+    has_uncertainty_entry: bool  # False if the parameter is not listed in any of the uncertainty dictionaries
+    lower: float                 # -inf if there is no minimum limit
+    upper: float                 # inf if there is no maximum limit
+
+    @property
+    def is_active(self) -> bool:
+        """True if the input contributes to the uncertainty."""
+        return self.distribution != 'none' and self.u > 0 and bool(np.isfinite(self.mean))
+
+    @property
+    def has_uniform_limits(self) -> bool:
+        return bool(np.isfinite(self.lower) and np.isfinite(self.upper) and self.lower <= self.upper)
+
+
+def _is_blank(value: Any) -> bool:
+    """True for None, nan and blank strings, which is what an empty cell in an input table can become."""
+    if isinstance(value, str):
+        return value.strip() == ''
+    return bool(np.isscalar(value) and pd.isna(value)) or value is None or value is pd.NA
+
+
+def _number(value: Any) -> float:
+    return np.nan if _is_blank(value) else float(value)
+
+
+def _output_number(value: Any) -> Any:
+    """
+    An output of the function as a Python number; nan if it is missing. The low precision types in numpy (float16, float32), and the
+    unsigned integers, would otherwise give wrong differences between two outputs.
+    """
+    if value is None or value is pd.NA:
+        return np.nan
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def _copy_output(output: Mapping) -> dict:
+    """Copy of the outputs, since the function can fill and return the same dictionary, or the same arrays, in every call."""
+    return {key : value.copy() if isinstance(value, np.ndarray) else value for key, value in output.items()}
+
+
+def _checked_output(output: Any) -> dict:
+    if not isinstance(output, Mapping):
+        raise TypeError(f'The function must return a dictionary with output names and values, not {type(output).__name__}.')
+    return _copy_output(output)
+
+
+def _is_text_or_object(value: Any) -> bool:
+    """True for settings that are not numbers, for example the name of an equation of state."""
+    if _is_blank(value):
+        return False
+    try:
+        float(value)
+    except (TypeError, ValueError):
+        return True
+    return isinstance(value, str)
+
+
+def _listing(names: Any, limit: int = 10) -> str:
+    names = [str(name) for name in names]
+    if len(names) > limit:
+        return ', '.join(names[:limit]) + f' and {len(names) - limit} more'
+    return ', '.join(names)
+
+
+def _largest_standard_uncertainty(indata: dict, name: str) -> float:
+    """Largest of the absolute and the percentage-based standard uncertainty, in the unit of the mean; nan if both are missing."""
+    std = abs(_number(indata.get('standard_uncertainty', {}).get(name)))
+    percent = _number(indata.get('standard_uncertainty_percent', {}).get(name))
+    if np.isnan(percent):
+        return std
+    return float(np.fmax(std, abs(percent*_number(indata['mean'][name])/100)))
+
+
+def _resolve_inputs(indata: dict) -> Dict[str, _Input]:
+    """Interpret the input dictionaries. The dictionaries are not modified."""
+    inputs = {}
+    for name, mean in indata['mean'].items():
+        distribution = indata.get('distribution', {}).get(name)
+        has_named_distribution = not _is_blank(distribution)
+        distribution = str(distribution).strip().lower() if has_named_distribution else 'normal'
+
+        if distribution == 'none':
+            u = np.nan
+            mean = np.nan if _is_text_or_object(mean) else _number(mean)
+        elif _is_text_or_object(mean):
+            if any(_number(indata.get(key, {}).get(name)) > 0 for key in ('standard_uncertainty', 'standard_uncertainty_percent')):
+                raise TypeError(f"The mean of '{name}' is {mean!r}, which is not a number, so it cannot have a standard uncertainty.")
+            u, mean = 0.0, np.nan
+        else:
+            u, mean = _largest_standard_uncertainty(indata, name), _number(mean)
+
+        lower = _number(indata.get('min', {}).get(name))
+        upper = _number(indata.get('max', {}).get(name))
+        item = _Input(
+            mean=mean,
+            u=u,
+            distribution=distribution,
+            has_named_distribution=has_named_distribution,
+            has_uncertainty_entry=any(name in indata.get(key, {}) for key in ('standard_uncertainty', 'standard_uncertainty_percent')),
+            lower=-np.inf if np.isnan(lower) else lower,
+            upper=np.inf if np.isnan(upper) else upper,
+            )
+        if distribution == 'uniform' and np.isnan(u) and item.has_uniform_limits:
+            item = item._replace(u=(item.upper - item.lower)/np.sqrt(12)) #GUM 4.3.7
+        inputs[name] = item
+    return inputs
+
+
+def _entries_without_input(indata: dict, inputs: Dict[str, _Input]) -> list:
+    """Entries that are not blank, for names that are not in 'mean'. The name can be misspelled."""
+    return [f"'{name}' in '{key}'"
+            for key in ('standard_uncertainty', 'standard_uncertainty_percent', 'distribution', 'min', 'max')
+            for name, value in indata.get(key, {}).items()
+            if name not in inputs and not _is_blank(value)]
+
+
+def _require_uncertainties(indata: dict, inputs: Dict[str, _Input]) -> None:
+    """Raise KeyError for inputs that are not listed in any of the uncertainty dictionaries, since the name can be misspelled."""
+    missing = [name for name, item in inputs.items()
+               if not item.has_uncertainty_entry and item.distribution != 'none'
+               and not (item.distribution == 'uniform' and item.has_uniform_limits)]
+    if missing:
+        unknown = _entries_without_input(indata, inputs)
+        raise KeyError(
+            "No entry in 'standard_uncertainty' or 'standard_uncertainty_percent' for: " + _listing(missing)
+            + ". Use nan for inputs without uncertainty."
+            + (" These entries are not in 'mean': " + _listing(unknown) + '.' if unknown else ''))
+
+
+def _warn_about_inputs(indata: dict, inputs: Dict[str, _Input]) -> None:
+    unknown = _entries_without_input(indata, inputs)
+    if unknown:
+        warnings.warn("These entries are ignored, because the names are not in 'mean': " + _listing(unknown) + '.', stacklevel=3)
+
+    absolute, percent = (indata.get(key, {}) for key in ('standard_uncertainty', 'standard_uncertainty_percent'))
+    percent_of_zero = [name for name, item in inputs.items()
+                       if item.mean == 0 and item.distribution != 'none' and _is_blank(absolute.get(name))
+                       and abs(_number(percent.get(name))) > 0]
+    if percent_of_zero:
+        warnings.warn(
+            'These inputs have a mean of 0 and an uncertainty only in %, so their uncertainty is 0: ' + _listing(percent_of_zero)
+            + ". Give a 'standard_uncertainty', which can be 0 if that is intended.",
+            stacklevel=3)
+
+    without_u = [name for name, item in inputs.items()
+                 if item.has_named_distribution and item.distribution != 'none' and np.isnan(item.u) and not np.isnan(item.mean)]
+    if without_u:
+        warnings.warn(
+            'These inputs have a distribution but no standard uncertainty, and are held fixed: ' + _listing(without_u) + '.',
+            stacklevel=3)
+
+    inconsistent = []
+    for name, item in inputs.items():
+        if item.distribution == 'uniform' and item.u > 0 and item.has_uniform_limits:
+            width = item.upper - item.lower
+            if abs(item.u - width/np.sqrt(12)) > 0.01*item.u or abs(item.mean - (item.lower + item.upper)/2) > 0.01*width:
+                inconsistent.append(name)
+    if inconsistent:
+        warnings.warn(
+            'These uniform inputs have a mean that is not midway between min and max, or a standard uncertainty that is not '
+            '(max - min)/sqrt(12): ' + _listing(inconsistent) + '. calculate_uncertainty uses the mean and the standard '
+            'uncertainty, while monte_carlo_simulation uses min and max.',
+            stacklevel=3)
+
+
+def _perturbation(mean: float, u: float, step_percent: Optional[float]) -> float:
+    """Perturbation of an input used to calculate sensitivity coefficients; see calculate_sensitivity_coefficients."""
+    if step_percent is None and np.isfinite(u) and u > 0:
+        size = min(max(u, 1e-4*abs(mean)), max(1e-2*abs(mean), u/100))
+        return -size if mean < 0 else size
+    if mean == 0:
+        return 0.0001
+    return mean*(1 + (1 if step_percent is None else step_percent)/100) - mean
+
+
+def _perturb_inputs(
+    mean: dict,
+    inputs: Dict[str, _Input],
+    names: list,
+    function: Callable[[dict], dict],
+    step_percent: Optional[float]
+) -> dict:
+    """
+    Calculate the sensitivity coefficients of the inputs in 'names'. They are 0 for the other inputs.
+    Returns the same dictionary as calculate_sensitivity_coefficients.
+    """
+    if step_percent is not None and not (np.isfinite(step_percent) and step_percent > 0):
+        raise ValueError(f'step_percent must be a positive number, not {step_percent}.')
+
+    # Low precision inputs would give the function a lower precision at the mean values than for the perturbed inputs
+    mean = {name : np.float64(value) if isinstance(value, (np.float16, np.float32)) else value for name, value in mean.items()}
+
+    # The function gets a copy of the input dictionary, in case it modifies it
+    original_output = _checked_output(function(copy.deepcopy(mean)))
+    original_values = {key : _output_number(value) for key, value in original_output.items()}
+
+    abs_sensitivity_coefficients = {name : {key : 0.0 for key in original_output} for name in inputs}
+    rel_sensitivity_coefficients = {name : {key : 0.0 for key in original_output} for name in inputs}
+    retried = []    # (output, input) where the perturbation was reversed
+    unresolved = [] # (output, input) without a sensitivity coefficient
+
+    def evaluate(name, step):
+        perturbed_input = copy.deepcopy(mean)
+        # A numpy number stays a numpy number, since for example division by zero is handled differently by Python numbers
+        number_type = np.float64 if isinstance(mean[name], np.number) else float
+        perturbed_input[name] = number_type(inputs[name].mean + step)
+        # The difference between the two floating point numbers is not exactly equal to the step
+        applied_step = perturbed_input[name] - inputs[name].mean
+        output = _checked_output(function(perturbed_input))
+        return {key : _output_number(value) for key, value in output.items()}, applied_step
+
+    for name in names:
+        if _is_text_or_object(mean[name]):
+            raise TypeError(f"The mean of '{name}' is {mean[name]!r}, which cannot be perturbed. Set its distribution to 'none'.")
+        if not np.isfinite(inputs[name].mean):
+            abs_sensitivity_coefficients[name] = {key : np.nan for key in original_output}
+            rel_sensitivity_coefficients[name] = {key : np.nan for key in original_output}
+            continue
+
+        step = _perturbation(inputs[name].mean, inputs[name].u, step_percent)
+        perturbed_output, applied_step = evaluate(name, step)
+
+        failed = {key for key, value in original_values.items() if np.isfinite(value) and not np.isfinite(perturbed_output[key])}
+        reversed_output, reversed_step = {}, np.nan
+        if failed:
+            try:
+                reversed_output, reversed_step = evaluate(name, -step)
+            except Exception: # An extra evaluation must not stop a calculation that can be completed without it
+                pass
+
+        for key, original in original_values.items():
+            output, difference = perturbed_output[key], applied_step
+            if key in failed:
+                output, difference = reversed_output.get(key, np.nan), reversed_step
+                (retried if np.isfinite(output) else unresolved).append((key, name))
+
+            if np.isfinite(output) and np.isfinite(original) and difference != 0:
+                abs_sensitivity_coefficients[name][key] = (output - original)/difference
+            else:
+                abs_sensitivity_coefficients[name][key] = np.nan
+
+            if original==0.0 or inputs[name].mean==0.0:
+                rel_sensitivity_coefficients[name][key] = np.nan
+            else:
+                rel_sensitivity_coefficients[name][key] = abs_sensitivity_coefficients[name][key]*inputs[name].mean/original
+
+    messages = []
+    for pairs, explanation in (
+        (retried, 'The perturbation was reversed, because the first one did not give a finite number.'),
+        (unresolved, 'The sensitivity coefficients are nan, because the perturbed inputs did not give a finite number.')
+        ):
+        if pairs:
+            messages.append(
+                explanation + ' Outputs: ' + _listing(dict.fromkeys(key for key, _ in pairs))
+                + '. Inputs: ' + _listing(dict.fromkeys(name for _, name in pairs)) + '.')
+    if messages:
+        warnings.warn(' '.join(messages), stacklevel=3)
+
+    return {
+        'absolute_sensitivity_coefficients' : abs_sensitivity_coefficients,
+        'relative_sensitivity_coefficients' : rel_sensitivity_coefficients,
+        'baseline_results' : original_output        
+        }
+
+
+def _resolve_correlations(
+    covariance: Optional[Mapping[Tuple[str, str], float]],
+    correlation: Optional[Mapping[Tuple[str, str], float]],
+    inputs: Dict[str, _Input]
+) -> Dict[Tuple[str, str], float]:
+    """
+    Check the covariances or correlation coefficients, and return the correlation coefficients of the pairs that contribute to
+    the uncertainty (both inputs have an uncertainty, and the correlation coefficient is not zero).
+    """
+    if covariance is not None and correlation is not None:
+        raise ValueError("Give either 'covariance' or 'correlation', not both.")
+    argument = 'correlation' if covariance is None else 'covariance'
+    given = correlation if covariance is None else covariance
+    if not given:
+        return {}
+
+    coefficients = {}
+    for pair, value in given.items():
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError(f"The keys of '{argument}' must be pairs of input names, for example ('m1', 'm2'), not {pair!r}.")
+        unknown = [name for name in pair if name not in inputs]
+        if unknown:
+            raise ValueError(f"'{argument}' contains names that are not inputs: {_listing(unknown)}.")
+        if pair[0] == pair[1]:
+            raise ValueError(f"'{argument}' contains the pair {pair}. The uncertainty of an input itself is its standard uncertainty.")
+        if pair[::-1] in coefficients:
+            raise ValueError(f"'{argument}' contains both {pair[::-1]} and {pair}. Give each pair once.")
+        for name in pair:
+            if inputs[name].distribution == 'none':
+                raise ValueError(f"'{argument}' contains '{name}', which has distribution 'none' and is held fixed.")
+        value = _number(value)
+        if not np.isfinite(value):
+            raise ValueError(f"The {argument} of {pair} is not a finite number.")
+
+        if covariance is not None and value != 0:
+            if any(np.isnan(inputs[name].mean) for name in pair):
+                continue # An input without a value is held fixed
+            u_1, u_2 = (inputs[name].u for name in pair)
+            if not (u_1 > 0 and u_2 > 0):
+                raise ValueError(f"The covariance of {pair} is {value:g}, but at least one of the inputs has no standard uncertainty.")
+            if abs(value) > (1 + 1e-9)*u_1*u_2:
+                raise ValueError(
+                    f"The covariance of {pair} is {value:g}, but it cannot be larger than the product of the standard uncertainties, "
+                    f"{u_1:g} * {u_2:g} = {u_1*u_2:g}.")
+            value = value/(u_1*u_2)
+        elif abs(value) > 1 + 1e-9:
+            raise ValueError(f"The correlation of {pair} is {value:g}. It must be from -1 to 1.")
+        coefficients[pair] = float(np.clip(value, -1, 1))
+
+    # Fully correlated inputs give eigenvalues of zero. The tolerance covers rounding errors only
+    if coefficients and np.linalg.eigvalsh(_correlation_matrix(coefficients)).min() < -1e-9:
+        raise ValueError(
+            f"The values in '{argument}' contradict each other: no quantities can be correlated like this (the correlation matrix has "
+            "a negative eigenvalue). When three or more inputs share a source of uncertainty, all pairs among them must be given.")
+
+    return {pair : r for pair, r in coefficients.items() if r != 0 and all(inputs[name].is_active for name in pair)}
+
+
+def _names_in_pairs(coefficients: Dict[Tuple[str, str], float]) -> list:
+    return list(dict.fromkeys(name for pair in coefficients for name in pair))
+
+
+def _correlation_matrix(coefficients: Dict[Tuple[str, str], float]) -> np.ndarray:
+    """Correlation matrix with the inputs in the order given by _names_in_pairs."""
+    index = {name : i for i, name in enumerate(_names_in_pairs(coefficients))}
+    matrix = np.eye(len(index))
+    for (name_1, name_2), r in coefficients.items():
+        matrix[index[name_1], index[name_2]] = matrix[index[name_2], index[name_1]] = r
+    return matrix
+
+
+def _correlation_factor(coefficients: Dict[Tuple[str, str], float]) -> np.ndarray:
+    """
+    Matrix F such that F @ F.T is the correlation matrix. An eigenvalue decomposition also handles fully correlated inputs, where a
+    Cholesky decomposition fails. Fully correlated inputs give eigenvalues of zero, apart from rounding errors, which are removed.
+    """
+    eigenvalues, eigenvectors = np.linalg.eigh(_correlation_matrix(coefficients))
+    rounding_error = len(eigenvalues)*np.finfo(float).eps*eigenvalues.max(initial=0)
+    return eigenvectors*np.sqrt(np.where(eigenvalues < rounding_error, 0, eigenvalues))
+
+
+def _generate_correlated_normal_distributions(
+    inputs: Dict[str, _Input],
+    correlations: Dict[Tuple[str, str], float],
+    n: int
+) -> Dict[str, np.ndarray]:
+    """
+    Generate samples of the correlated inputs from their joint normal distribution. If a sample of one input is outside its limits,
+    the samples of all the correlated inputs are redrawn, so that they stay correlated.
+    """
+    names = _names_in_pairs(correlations)
+    for name in names:
+        item = inputs[name]
+        if item.distribution != 'normal':
+            raise ValueError(f"'{name}' is correlated with another input and must have distribution 'normal', not '{item.distribution}'.")
+        if item.lower > item.mean - 5*item.u or item.upper < item.mean + 5*item.u:
+            raise ValueError(
+                f"'{name}' is correlated with another input, and its 'min' or 'max' is less than 5 standard uncertainties from the mean. "
+                "Such a limit changes the uncertainty and the correlation. Remove the limit, or give the shared source of uncertainty as "
+                "a separate input to the function instead of a correlation.")
+
+    factor = _correlation_factor(correlations)
+    mean, u, lower, upper = (np.array([getattr(inputs[name], key) for name in names]) for key in ('mean', 'u', 'lower', 'upper'))
+
+    samples = np.empty((0, len(names)))
+    while len(samples) < n:
+        draws = mean + u*(np.random.standard_normal((n - len(samples), len(names))) @ factor.T)
+        samples = np.concatenate((samples, draws[np.all((draws >= lower) & (draws <= upper), axis=1)]))
+    return {name : samples[:, i] for i, name in enumerate(names)}
+
+
 def generate_normal_distribution(
     mean: float,
     stddev: float,
@@ -514,13 +938,13 @@ def standard_uncertainty_selector(indata: dict) -> dict:
     Parameters
     ----------
     indata : dict
-        A dictionary that holds the following required keys:
+        A dictionary that holds the following keys. At least one of the two uncertainty keys is required:
 
         'mean' : dict
             A dictionary that holds the mean values for each input parameter.
         'standard_uncertainty' : dict
             A dictionary that holds the standard uncertainty values for each input parameter.
-        'standard_uncertainty_percent' : dict, optional
+        'standard_uncertainty_percent' : dict
             A dictionary that holds the percentage standard uncertainty for each input parameter.
     
     Returns
@@ -534,41 +958,13 @@ def standard_uncertainty_selector(indata: dict) -> dict:
     
     Notes
     -----
-    If the 'standard_uncertainty_percent' key is not present in the input dictionary, the
-    function returns the 'standard_uncertainty' key.
+    Blank values (None, nan or an empty string) are ignored. If both values are blank, the standard uncertainty is nan.
+    'distribution', 'min' and 'max' are not used, so an input that calculate_uncertainty holds fixed ('none'), or where it calculates
+    the standard uncertainty from the limits ('uniform'), is not treated differently here.
     """
     
-    
-    standard_uncertainty_used = {}
-    
-    #Check if standard_uncertainty_percent is given for the dataset
-    if 'standard_uncertainty_percent' in indata:
-        for key in indata['standard_uncertainty']:
-            
-            std = indata['standard_uncertainty'][key] #standard uncertainty from the standard_uncertainty column
-            std_from_perc = indata['standard_uncertainty_percent'][key]*indata['mean'][key]/100 #standard uncertainty calculated from the standard_uncertainty_percent column
-
-            # check if both std and std_from_perc are nan
-            if np.isnan(std) and np.isnan(std_from_perc):
-                standard_uncertainty_used[key] = np.nan
-            
-            # check if std is nan and std_from_perc is a number
-            elif np.isnan(std) and not np.isnan(std_from_perc):
-                standard_uncertainty_used[key] = std_from_perc
-            
-            # check if std_from_perc is nan and std is a number
-            elif np.isnan(std_from_perc) and not np.isnan(std):
-                standard_uncertainty_used[key] = std
-            
-            # check if both std and std_from_perc are numbers
-            elif not np.isnan(std) and not np.isnan(std_from_perc):
-                standard_uncertainty_used[key] = np.max([std, std_from_perc])
-    
-    #If standard_uncertainty_percent is not given, the function returns the standard_uncertainty column
-    else:
-        standard_uncertainty_used = {key : abs(val) for key, val in indata['standard_uncertainty'].items()}
-    
-    return {key : abs(val) for key, val in standard_uncertainty_used.items()}
+    names = dict.fromkeys([*indata.get('standard_uncertainty', {}), *indata.get('standard_uncertainty_percent', {})])
+    return {name : _largest_standard_uncertainty(indata, name) for name in names}
 
 
 
@@ -599,6 +995,29 @@ def calculate_percentage_deviation_from_mean(dataframe: pd.DataFrame) -> pd.Data
 
     return percentage_deviation
 
+def _warn_about_non_finite_results(dataframe: pd.DataFrame) -> None:
+    failed, with_nan, with_inf = [], [], []
+    for column in dataframe.columns:
+        values = pd.to_numeric(dataframe[column], errors='coerce').to_numpy(dtype=float)
+        n_nan, n_inf = int(np.isnan(values).sum()), int(np.isinf(values).sum())
+        if n_nan and n_nan == len(values):
+            failed.append(column)
+        elif n_nan:
+            with_nan.append(f'{column} ({n_nan} of {len(values)})')
+        if n_inf:
+            with_inf.append(f'{column} ({n_inf} of {len(values)})')
+
+    messages = []
+    if with_nan:
+        messages.append('NaN results are left out, so the statistics describe only the remaining simulations: ' + _listing(with_nan) + '.')
+    if with_inf:
+        messages.append('Infinite results, so the statistics are not valid: ' + _listing(with_inf) + '.')
+    if failed:
+        messages.append('Only NaN results: ' + _listing(failed) + '.')
+    if messages:
+        warnings.warn(' '.join(messages), stacklevel=3)
+
+
 def calculate_monte_carlo_statistics(dataframe: pd.DataFrame) -> pd.DataFrame:
     """
     Calculates descriptive statistics on a given pandas DataFrame using Monte Carlo simulation.
@@ -616,8 +1035,14 @@ def calculate_monte_carlo_statistics(dataframe: pd.DataFrame) -> pd.DataFrame:
         two times the standard deviation (std_dev_k2), and two times the standard deviation as a percentage of the mean (std_dev_percent_k2)
         for each column of the original DataFrame. If the mean of a column is zero, the standard deviation as a percentage and two times the 
         standard deviation as a percentage are set to NaN because they are not defined.
+
+    Notes
+    -----
+    A warning lists the columns with results that are not finite numbers. NaN results are left out of the statistics, which then
+    describe only the simulations that gave a result. The statistics of columns with infinite results are not valid.
     """
     
+    _warn_about_non_finite_results(dataframe)
     statistics = {}
 
     for column in dataframe.columns:

@@ -56,7 +56,7 @@ The input composition is provided in mole percent, which is converted to mass pe
 **Applicability:** Designed for North Sea fiscal metering applications. 
 
 **Limitations:**
-- The molar mass ratio approach doesn't capture the analytical challenges of heavy components. The uncertainty prediction from this model increases with component mass, while in reality, the opposite will often be the case.
+- The molar mass ratio approach doesn't capture the analytical challenges of heavy components. The uncertainty prediction from this model decreases with component mass, while in reality, the opposite will often be the case.
 - Tend to underestimate uncertainty for rich gases even more than ASTM D1945 - particularly for C6+ components
 - May slightly overestimate uncertainty for lean pipeline gases
 
@@ -137,12 +137,12 @@ result_norsok = gas_composition.component_uncertainty_from_norsok_I106(compositi
 result_hagenvik = gas_composition.component_uncertainty_from_haagenvik2024(composition)
 
 # Use in uncertainty propagation
-from uncertaintylib import calculate_uncertainty
+from uncertaintylib import uncertainty_functions
 
-density_uncertainty = calculate_uncertainty(
-    calculate_density_function,
-    parameters=result_hagenvik,
-    n_samples=10000
+# calculate_density is a function that takes the composition and returns {'rho': density}
+density_uncertainty = uncertainty_functions.calculate_uncertainty(
+    indata=result_hagenvik,
+    function=calculate_density
 )
 ```
 
