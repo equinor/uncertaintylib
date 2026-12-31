@@ -11,7 +11,7 @@ cases.
   script.
 - The combined standard uncertainty is calculated and multiplied by 2 (k=2).
 - The result is printed next to the value from the conventional calculation in Example 03
-  (`0.5892192204199442`, written in the script).
+  (`0.58933`, written in the script).
 
 ## Part 2: Ultrasonic flowmeter (USM)
 

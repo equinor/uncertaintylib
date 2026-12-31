@@ -55,14 +55,14 @@ u = {
 }
 
 ci = {
-      'C': 1.0000000000000107,
-      'epsilon': 1.0000000000000087,
-      'D': -0.12981231163619467,
-      'd': 2.1483481065099674,
-      'deltaP': 0.4987562112088981,
-      'P': 0.4987562112089,
-      'm/Z': 0.49875621120889957,
-      'T': -0.4962809790010803
+      'C': 1.0,
+      'epsilon': 1.0,
+      'D': -0.13262,
+      'd': 2.13386,
+      'deltaP': 0.49996,
+      'P': 0.49981,
+      'm/Z': 0.49973,
+      'T': -0.49983
 }
 
 # Calculate combined standard uncertainty (k=1) for orifice meter
@@ -72,7 +72,7 @@ print('Orifice Meter: Based on combined_standard_uncertainty function (k=2)')
 print(U_expanded)
 
 # Compare to value from example 03 (conventional calculation)
-U_example_3 = 0.5892192204199442
+U_example_3 = 0.58933
 print('\nOrifice Meter: Based on calculate_uncertainty function (example 03)')
 print(U_example_3)
 
